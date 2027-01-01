@@ -132,6 +132,7 @@ Analysis object fields:
 | `onsets` | object or `null` | `--onsets` only, see below; `null` for digital silence |
 | `fingerprint` | object or `null` | `--fingerprint` only, see below |
 | `rhythm` | object or `null` | pulse, bar, accents and tempo curve (experimental), see below |
+| `structure` | object or `null` | repeated passes of the tune and loop jump points (experimental), see below |
 
 **Spectral complexity and entropy.** Two measures of how many frequencies a
 recording uses, each the median over all non-silent frames (2048 samples, hop
@@ -369,6 +370,61 @@ On the labelled tunes in `scripts/eval/folk_labels.json`, the bar is right for
 cappella hanter dro gets 4 quarters instead of 6. These tunes were also used
 to design the method, so expect lower accuracy on other music: check
 `barScore` and `alternatives`.
+
+### Structure (experimental)
+
+Most dance music is a tune of about 8 bars played several times, sometimes
+two or more tunes in turn (AAAABBBB). `structure` finds the passes of the tune
+and the places where a player can jump back to loop the track without a break.
+It is `null` when no repeating tune is found: digital silence, fewer than 32
+beats, free-time or through-composed music, or when fewer than three passes
+repeat.
+
+```json
+"structure": {
+  "schema": 2, "tuneSec": 11.146, "tuneBeats": 24, "tuneBars": 7.9, "tunePulses": 24,
+  "intro": [0, 3.437], "outro": [205.915, 211.12], "form": "ABABABABCCCCCCCCCC",
+  "passes": [{"label": "A", "start": 3.437, "end": 14.663, "confidence": 0.78}, ...],
+  "jumps": [{"from": 37.164, "to": 14.663, "score": 0.9}, ...]
+}
+```
+
+| field | meaning |
+|---|---|
+| `tuneSec`, `tuneBeats` | length of one pass, in seconds and in beat ticks (the `beats` of `--beats`) |
+| `tuneBars`, `tunePulses` | the same in `rhythm` bars (one decimal) and pulses; `null` when `rhythm` is `null` |
+| `intro` | `[0, start of the first pass]` |
+| `outro` | `[end of the last pass, duration]` |
+| `form` | the pass labels in order, one letter each |
+| `passes` | each pass with its label, start and end in seconds, and `confidence`: its similarity (0..1) to the most similar other pass |
+| `jumps` | loop points, sorted by `from`: playback at `from` can continue at the earlier time `to`; `score` 0.75..1 |
+
+How it is measured: 12-bin chroma (Essentia's HPCP, from the same spectral
+peaks as the tuning), averaged per beat tick, with the track's mean chroma
+removed. The tune length is the lag between 6 and 45 s at which this chroma
+repeats best; a lag whose double repeats as well is preferred, and of lags
+that repeat about equally well the shortest. The passes start where each pass
+has a twin, a similar pass elsewhere; a pass that straddles two tunes has
+none. Passes without a twin at the start and end are intro and outro. Labels
+come from clustering the passes by chroma, so a tune played by another
+instrument usually keeps its letter, while a variation may get a new one.
+
+A jump goes from the start of a pass back to the start of an earlier pass
+with the same label, so the music after the jump is the same tune as the
+music it replaces. Its score weighs the chroma of the 4 beats before and after
+both points (0.4 each) and how close the loudness is there (0.2). The end of
+the last pass can also jump back to the start of a pass; only the beats before
+count there. At most 3 jumps per point and 64 in all are reported, those
+under 0.75 are left out.
+
+Measured on 30 dance tracks (bourrées, valses, valses à 5 temps, an dros,
+scottishes, polskas, mazurkas, laridés): 24 got a structure and 6 `null`.
+`tuneBars` was 8, 16 or 24 on 8 of them and 4 to 5 on 8 more (the two
+halves of a tune differ less than two tunes do); the other 8 came out at 2,
+6, 11, 12 or 21 bars, partly where `rhythm`'s bar is not the dance's bar.
+Arrangements that change with every pass get many letters. Check `tuneBars`
+and `form` before relying on the labels; a jump only needs the music around
+its two points to match, so it is the more robust part.
 
 ### File names
 

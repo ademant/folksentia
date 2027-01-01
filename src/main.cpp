@@ -111,6 +111,20 @@ struct Rhythm {
   std::optional<Microtiming> microtiming;
 };
 
+// Repeated passes of the tune and loop jump points (measureStructure, #64).
+// Times in seconds, on the beat ticks.
+struct Structure {
+  int tuneTicks = 0;                 // one pass of the tune, in beat ticks
+  Real tuneSec = 0;
+  std::optional<Real> tuneBars;      // tune / rhythm.barSec, when rhythm is known
+  std::optional<int> tunePulses;     // tune / rhythm.pulseSec, when rhythm is known
+  Real introEnd = 0, outroStart = 0; // intro [0, introEnd), outro [outroStart, end)
+  struct Pass { char label; Real start, end, confidence; };
+  std::vector<Pass> passes;
+  struct Jump { Real from, to, score; };
+  std::vector<Jump> jumps;
+};
+
 struct Features {
   Real duration = 0;
   // Tempo, key and tuning are unset when they could not be measured (digital
@@ -158,6 +172,9 @@ struct Features {
 
   // Unset for silence, short files, or when no cycle can be measured.
   std::optional<Rhythm> rhythm;
+
+  // Unset when no repeating tune is found (see measureStructure).
+  std::optional<Structure> structure;
 };
 
 using AlgoPtr = std::unique_ptr<Algorithm>;
@@ -1445,6 +1462,227 @@ std::optional<Rhythm::Microtiming> measureMicrotiming(const std::vector<Real>& t
   return m;
 }
 
+// Tune structure (#64). Most dance music is a tune of about 8 bars played
+// several times, sometimes two or more tunes in turn (AAAABBBB). On the beat
+// ticks: the tune period is the lag at which the beat chroma repeats best
+// (between kTuneMinSec and kTuneMaxSec; a lag whose double repeats as well is
+// preferred, and of near-equal lags the shortest). The passes start at the
+// phase where every pass has a similar pass elsewhere (a pass that straddles
+// two tunes has none). Leading and trailing passes without such a twin are
+// intro and outro. Passes are labelled by average-linkage clustering of their
+// chroma. A jump goes from a pass boundary back to an earlier one where the
+// following pass has the same label, scored by the chroma just before and
+// after both boundaries and the loudness there; the end of the last pass can
+// jump back too. The tick grid is used because a pass of whole bars is a
+// whole number of ticks even when a tick is not a whole number of pulses.
+constexpr Real kTuneMinSec = 6, kTuneMaxSec = 45, kTuneNearEqual = 0.04;
+constexpr Real kTwinMin = 0.6;          // pass similarity that counts as a repeat
+constexpr Real kTwinMedianMin = 0.5;    // below this the track has no clear tune
+constexpr Real kLabelLink = 0.5;        // mean similarity to merge two labels
+constexpr Real kJumpMin = 0.75;         // weaker jumps are not reported
+constexpr int kJumpContext = 4;         // ticks compared on each side of a boundary
+constexpr int kMinRepeatedPasses = 3;
+constexpr size_t kMaxJumpsPerBoundary = 3, kMaxJumps = 64;
+constexpr int kChromaBins = 12;
+
+// Chroma frames (HPCP, kChromaBins per frame) and frame energy, at a fixed hop.
+struct ChromaFrames {
+  Real hopSec = 0, centreSec = 0;  // time of frame i: centreSec + i * hopSec
+  std::vector<std::array<Real, kChromaBins>> hpcp;
+  std::vector<Real> energy;
+};
+
+std::optional<Structure> measureStructure(const ChromaFrames& c, const std::vector<Real>& beatTicks,
+                                          const std::optional<Rhythm>& rhythm) {
+  if (beatTicks.size() < 32 || c.hpcp.empty() || !(c.hopSec > 0)) return std::nullopt;
+  // The tracker often misses the first beat and stops before the end, which
+  // would cut the first and last pass short: extend the ticks at the median
+  // interval to cover the whole track.
+  std::vector<Real> ticks;
+  {
+    std::vector<Real> d;
+    for (size_t i = 1; i < beatTicks.size(); ++i) d.push_back(beatTicks[i] - beatTicks[i - 1]);
+    const Real step = median(d);
+    if (!(step > 0)) return std::nullopt;
+    const Real endSec = c.centreSec + c.hpcp.size() * c.hopSec;
+    for (Real t = beatTicks.front() - step; t > -step / 2; t -= step) ticks.insert(ticks.begin(), std::max(t, Real(0)));
+    ticks.insert(ticks.end(), beatTicks.begin(), beatTicks.end());
+    for (Real t = beatTicks.back() + step; t <= endSec; t += step) ticks.push_back(t);
+  }
+  // Mean chroma and energy per tick interval.
+  const int n = int(ticks.size()) - 1;
+  std::vector<std::array<Real, kChromaBins>> B(n);
+  std::vector<Real> E(n, 0);
+  for (int i = 0; i < n; ++i) {
+    long a = std::lround((ticks[i] - c.centreSec) / c.hopSec);
+    long b = std::lround((ticks[i + 1] - c.centreSec) / c.hopSec);
+    a = std::clamp(a, 0L, long(c.hpcp.size()) - 1);
+    b = std::clamp(std::max(b, a + 1), 1L, long(c.hpcp.size()));
+    B[i].fill(0);
+    for (long j = a; j < b; ++j) {
+      for (int k = 0; k < kChromaBins; ++k) B[i][k] += c.hpcp[j][k];
+      E[i] += c.energy[j];
+    }
+    E[i] /= Real(b - a);
+  }
+  // Remove the track's mean chroma (drone, key), unit length per tick.
+  std::array<Real, kChromaBins> mean{};
+  for (const auto& v : B) for (int k = 0; k < kChromaBins; ++k) mean[k] += v[k] / n;
+  for (auto& v : B) {
+    Real norm = 0;
+    for (int k = 0; k < kChromaBins; ++k) { v[k] -= mean[k]; norm += v[k] * v[k]; }
+    norm = std::sqrt(norm) + Real(1e-9);
+    for (Real& x : v) x /= norm;
+  }
+  const auto dot = [&](int i, int j) {
+    Real s = 0;
+    for (int k = 0; k < kChromaBins; ++k) s += B[i][k] * B[j][k];
+    return s;
+  };
+  // Similarity of a run of `len` ticks at i with the run at j (cosine over the run).
+  const auto runSim = [&](int i, int j, int len) {
+    Real s = 0;
+    for (int m = 0; m < len; ++m) s += dot(i + m, j + m);
+    return s / len;  // each tick has unit length, so this is the run cosine
+  };
+
+  // Tune period.
+  std::vector<Real> ibi;
+  for (size_t i = 1; i < ticks.size(); ++i) ibi.push_back(ticks[i] - ticks[i - 1]);
+  const Real tick = median(ibi);
+  if (!(tick > 0)) return std::nullopt;
+  const int maxLag = std::min(n / 3, int(kTuneMaxSec / tick) + 1);
+  std::vector<Real> L(maxLag + 2, -1);
+  for (int l = 1; l <= maxLag + 1 && l < n; ++l) {
+    Real s = 0;
+    for (int i = 0; i + l < n; ++i) s += dot(i, i + l);
+    L[l] = s / (n - l);
+  }
+  std::vector<int> cand;
+  for (int l = 2; l <= maxLag; ++l)
+    if (l * tick >= kTuneMinSec && L[l] >= L[l - 1] && L[l] >= L[l + 1]) cand.push_back(l);
+  if (cand.empty()) return std::nullopt;
+  const auto tuneScore = [&](int l) {
+    if (2 * l + 1 < int(L.size())) return Real(0.5) * L[l] + Real(0.5) * std::max({L[2 * l - 1], L[2 * l], L[2 * l + 1]});
+    return L[l];
+  };
+  Real bestScore = -9;
+  for (int l : cand) bestScore = std::max(bestScore, tuneScore(l));
+  int P = 0;
+  for (int l : cand) if (tuneScore(l) >= bestScore - kTuneNearEqual) { P = l; break; }
+  if (n / P < kMinRepeatedPasses) return std::nullopt;
+
+  // Phase: every pass should have a twin elsewhere.
+  struct Layout { std::vector<int> starts; std::vector<std::vector<Real>> M; std::vector<Real> twin; Real score = -9; };
+  const auto layout = [&](int phase) {
+    Layout y;
+    for (int s = phase; s + P <= n; s += P) y.starts.push_back(s);
+    const size_t K = y.starts.size();
+    y.M.assign(K, std::vector<Real>(K, 1));
+    y.twin.assign(K, -1);
+    for (size_t a = 0; a < K; ++a)
+      for (size_t b = a + 1; b < K; ++b) y.M[a][b] = y.M[b][a] = runSim(y.starts[a], y.starts[b], P);
+    for (size_t a = 0; a < K; ++a)
+      for (size_t b = 0; b < K; ++b) if (a != b) y.twin[a] = std::max(y.twin[a], y.M[a][b]);
+    if (K > 1) y.score = std::accumulate(y.twin.begin(), y.twin.end(), Real(0)) / K;
+    return y;
+  };
+  Layout best;
+  for (int phase = 0; phase < P; ++phase) {
+    Layout y = layout(phase);
+    if (y.score > best.score) best = std::move(y);
+  }
+  const auto& starts = best.starts;
+  const auto& twin = best.twin;
+  size_t k0 = 0, k1 = starts.size();
+  while (k0 < k1 && twin[k0] < kTwinMin) ++k0;
+  while (k1 > k0 && twin[k1 - 1] < kTwinMin) --k1;
+  if (int(k1 - k0) < kMinRepeatedPasses) return std::nullopt;
+  if (median(std::vector<Real>(twin.begin() + k0, twin.begin() + k1)) < kTwinMedianMin) return std::nullopt;
+
+  // Labels: average-linkage clustering of the passes k0..k1-1.
+  std::vector<std::vector<size_t>> clusters;
+  for (size_t k = k0; k < k1; ++k) clusters.push_back({k});
+  while (clusters.size() > 1) {
+    Real top = -9;
+    size_t ba = 0, bb = 0;
+    for (size_t a = 0; a < clusters.size(); ++a)
+      for (size_t b = a + 1; b < clusters.size(); ++b) {
+        Real s = 0;
+        for (size_t i : clusters[a]) for (size_t j : clusters[b]) s += best.M[i][j];
+        s /= Real(clusters[a].size() * clusters[b].size());
+        if (s > top) { top = s; ba = a; bb = b; }
+      }
+    if (top < kLabelLink) break;
+    clusters[ba].insert(clusters[ba].end(), clusters[bb].begin(), clusters[bb].end());
+    clusters.erase(clusters.begin() + long(bb));
+  }
+  std::sort(clusters.begin(), clusters.end(),
+            [](const auto& a, const auto& b) { return *std::min_element(a.begin(), a.end()) < *std::min_element(b.begin(), b.end()); });
+  std::vector<char> label(starts.size(), '?');
+  for (size_t c2 = 0; c2 < clusters.size(); ++c2)
+    for (size_t k : clusters[c2]) label[k] = c2 < 26 ? char('A' + c2) : char('a' + std::min<size_t>(c2 - 26, 25));
+
+  const auto T = [&](int i) { return ticks[std::clamp(i, 0, n)]; };
+  Structure s;
+  s.tuneTicks = P;
+  s.tuneSec = P * tick;
+  if (rhythm && rhythm->barSec > 0) s.tuneBars = s.tuneSec / rhythm->barSec;
+  if (rhythm && rhythm->pulseSec > 0) s.tunePulses = int(std::lround(s.tuneSec / rhythm->pulseSec));
+  s.introEnd = T(starts[k0]);
+  s.outroStart = T(starts[k1 - 1] + P);
+  for (size_t k = k0; k < k1; ++k)
+    s.passes.push_back({label[k], T(starts[k]), T(starts[k] + P), std::clamp(twin[k], Real(0), Real(1))});
+
+  // Jumps. Boundary of pass k = its start; the pass after it is pass k.
+  const int ctx = kJumpContext;
+  const auto level = [&](int b) {
+    Real sum = 0;
+    int cnt = 0;
+    for (int i = std::max(0, b - ctx); i < std::min(n, b + ctx); ++i) { sum += E[i]; ++cnt; }
+    return cnt ? sum / cnt : Real(0);
+  };
+  const auto levelMatch = [&](int a, int b) {
+    const Real la = level(a), lb = level(b);
+    if (!(la > 0) || !(lb > 0)) return Real(0);
+    return std::max(Real(0), 1 - std::abs(std::log(la / lb)) / std::log(Real(2)));
+  };
+  const auto addBest = [&](std::vector<Structure::Jump>& from) {
+    std::sort(from.begin(), from.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    if (from.size() > kMaxJumpsPerBoundary) from.resize(kMaxJumpsPerBoundary);
+    s.jumps.insert(s.jumps.end(), from.begin(), from.end());
+  };
+  for (size_t i = k0 + 1; i < k1; ++i) {
+    std::vector<Structure::Jump> from;
+    for (size_t j = k0; j < i; ++j) {
+      if (label[i] != label[j]) continue;
+      const int bi = starts[i], bj = starts[j];
+      if (bi < ctx || bj < ctx || bi + ctx > n || bj + ctx > n) continue;
+      const Real score = Real(0.4) * runSim(bi - ctx, bj - ctx, ctx) + Real(0.4) * runSim(bi, bj, ctx) +
+                         Real(0.2) * levelMatch(bi, bj);
+      if (score >= kJumpMin) from.push_back({T(bi), T(bj), score});
+    }
+    addBest(from);
+  }
+  {  // from the end of the last pass back to the start of a pass; what would
+     // follow the end is not known, so only the chroma before both counts
+    std::vector<Structure::Jump> from;
+    const int be = starts[k1 - 1] + P;
+    for (size_t j = k0; j < k1; ++j) {
+      const int bj = starts[j];
+      if (be < ctx || bj < ctx || be > n) continue;
+      const Real score = Real(0.6) * runSim(be - ctx, bj - ctx, ctx) + Real(0.2) + Real(0.2) * levelMatch(be - ctx, bj - ctx);
+      if (score >= kJumpMin) from.push_back({T(be), T(bj), score});
+    }
+    addBest(from);
+  }
+  std::sort(s.jumps.begin(), s.jumps.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+  if (s.jumps.size() > kMaxJumps) s.jumps.resize(kMaxJumps);
+  std::sort(s.jumps.begin(), s.jumps.end(),
+            [](const auto& a, const auto& b) { return a.from != b.from ? a.from < b.from : a.score > b.score; });
+  return s;
+}
+
 Features analyze(const std::string& file, const Options& opt) {
   Features f;
   const Real sr = opt.sampleRate;
@@ -1516,7 +1754,9 @@ Features analyze(const std::string& file, const Options& opt) {
   rhythmAudio.shrink_to_fit();
 
   // Tuning frequency (interesting for non-440 Hz folk instruments), over the
-  // whole file and per kTuningSegmentSec segment for its spread.
+  // whole file and per kTuningSegmentSec segment for its spread. The same
+  // pass collects the chroma frames for the tune structure.
+  ChromaFrames chroma;
   if (!silent) {
     const int frameSize = 4096, hopSize = 2048;
     // SpectralPeaks reports the first bin of its range as a peak, at the
@@ -1534,8 +1774,18 @@ Features analyze(const std::string& file, const Options& opt) {
                       "orderBy", "magnitude", "magnitudeThreshold", 1e-5);
     auto tuning = make("TuningFrequency");
     auto segmentTuning = make("TuningFrequency");
+    // Chroma for the tune structure, from the same peaks. The reference stays
+    // at 440 Hz: a tuning offset shifts every frame alike, which does not
+    // change how similar two frames are.
+    auto hpcp = make("HPCP", "size", kChromaBins, "sampleRate", sr, "minFrequency", kPeakMinHz,
+                     "maxFrequency", kPeakMaxHz);
 
-    std::vector<Real> frame, windowed, spec, allFreqs, allMags, freqs, mags;
+    std::vector<Real> frame, windowed, spec, allFreqs, allMags, freqs, mags, pcp;
+    hpcp->input("frequencies").set(freqs);
+    hpcp->input("magnitudes").set(mags);
+    hpcp->output("hpcp").set(pcp);
+    chroma.hopSec = hopSize / sr;
+    chroma.centreSec = frameSize / (2 * sr);
     cutter->input("signal").set(audio);
     cutter->output("frame").set(frame);
     window->input("frame").set(frame);
@@ -1568,6 +1818,8 @@ Features analyze(const std::string& file, const Options& opt) {
       cutter->compute();
       if (frame.empty()) break;
       if (index > 0 && index % framesPerSegment == 0) endSegment();
+      chroma.hpcp.emplace_back().fill(0);
+      chroma.energy.push_back(0);
       if (isSilent(frame)) continue;
       window->compute();
       spectrum->compute();
@@ -1578,6 +1830,13 @@ Features analyze(const std::string& file, const Options& opt) {
         if (allFreqs[i] < kPeakMinHz + edge || allFreqs[i] > kPeakMaxHz - edge) continue;
         freqs.push_back(allFreqs[i]);
         mags.push_back(allMags[i]);
+      }
+      Real energy = 0;
+      for (Real v : spec) energy += v * v;
+      chroma.energy.back() = energy;
+      if (!freqs.empty()) {
+        hpcp->compute();
+        for (int k = 0; k < kChromaBins && k < int(pcp.size()); ++k) chroma.hpcp.back()[k] = pcp[k];
       }
       tuning->compute();  // accumulates; output is the running estimate
       segmentTuning->compute();
@@ -1633,6 +1892,10 @@ Features analyze(const std::string& file, const Options& opt) {
     f.rhythm->tempoStability.jitterPct = beatJitter(f.ticks);
     f.rhythm->microtiming = measureMicrotiming(f.ticks, *f.rhythm, *onsets);
   }
+
+  // Passes of the tune and loop jump points.
+  if (!silent) f.structure = measureStructure(chroma, f.ticks, f.rhythm);
+  chroma = ChromaFrames();
 
   // Silence at start and end.
   f.silenceThresholdDb = opt.silenceAuto ? autoSilenceThreshold(f, opt.silenceThresholdDb)
@@ -1733,6 +1996,37 @@ void printRhythm(std::ostream& o, const std::optional<Rhythm>& r, const std::str
   o << "\n" << in << "}";
 }
 
+// The "structure" member's value; `in` is the indent of the member.
+void printStructure(std::ostream& o, const std::optional<Structure>& s, Real duration, const std::string& in) {
+  if (!s) { o << "null"; return; }
+  const std::string in2 = in + "  ", in3 = in2 + "  ";
+  o << "{\n"
+    << in2 << "\"schema\": " << kSchema << ",\n"
+    << in2 << "\"tuneSec\": " << jsonSeconds(s->tuneSec) << ",\n"
+    << in2 << "\"tuneBeats\": " << s->tuneTicks << ",\n"
+    << in2 << "\"tuneBars\": "
+    << jsonNum(s->tuneBars ? std::optional<Real>(std::round(*s->tuneBars * 10) / 10) : std::nullopt) << ",\n"
+    << in2 << "\"tunePulses\": " << jsonInt(s->tunePulses) << ",\n"
+    << in2 << "\"intro\": [0, " << jsonSeconds(s->introEnd) << "],\n"
+    << in2 << "\"outro\": [" << jsonSeconds(s->outroStart) << ", " << jsonSeconds(std::max(duration, s->outroStart)) << "],\n"
+    << in2 << "\"form\": \"";
+  for (const auto& p : s->passes) o << p.label;
+  o << "\",\n" << in2 << "\"passes\": [";
+  for (size_t i = 0; i < s->passes.size(); ++i) {
+    const auto& p = s->passes[i];
+    o << (i ? "," : "") << "\n" << in3 << "{\"label\": \"" << p.label << "\", \"start\": " << jsonSeconds(p.start)
+      << ", \"end\": " << jsonSeconds(p.end)
+      << ", \"confidence\": " << jsonNum(Real(std::round(p.confidence * 100) / 100)) << "}";
+  }
+  o << (s->passes.empty() ? "" : "\n" + in2) << "],\n" << in2 << "\"jumps\": [";
+  for (size_t i = 0; i < s->jumps.size(); ++i) {
+    const auto& j = s->jumps[i];
+    o << (i ? "," : "") << "\n" << in3 << "{\"from\": " << jsonSeconds(j.from) << ", \"to\": " << jsonSeconds(j.to)
+      << ", \"score\": " << jsonNum(Real(std::round(j.score * 100) / 100)) << "}";
+  }
+  o << (s->jumps.empty() ? "" : "\n" + in2) << "]\n" << in << "}";
+}
+
 // Indentation: `indent` is the outer indent; members use indent + 2 spaces.
 void printFile(std::ostream& o, const std::string& file, const Features& f,
                const Options& opt, const std::string& indent) {
@@ -1771,6 +2065,8 @@ void printFile(std::ostream& o, const std::string& file, const Features& f,
     << in << "},\n"
     << in << "\"rhythm\": ";
   printRhythm(o, f.rhythm, in);
+  o << ",\n" << in << "\"structure\": ";
+  printStructure(o, f.structure, f.duration, in);
   if (opt.waveformBins > 0) {
     o << ",\n" << in << "\"waveform\": {\n"
       << in2 << "\"schema\": " << kSchema << ",\n"

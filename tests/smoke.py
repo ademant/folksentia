@@ -55,6 +55,33 @@ def clicks(rate=44100, bpm=120.0, seconds=20.0, lead=1.0, tail=0.5):
     return [0.0] * n_lead + body + [0.0] * n_tail
 
 
+def tune_form(rate=22050, form="AAABBB", bar_beats=4, beat=0.5, bars=8):
+    """A played tune: each letter is one pass of `bars` bars of quarter notes
+    (a sine with two overtones per note, a click on each beat, a bass note on
+    each bar). Tunes A and B use different notes, and the two halves of a
+    tune differ, so one pass is the shortest repeat."""
+    rnd = random.Random(7)
+    notes = {k: [rnd.choice([0, 2, 4, 5, 7, 9, 11, 12, 14]) + (0 if k == "A" else 1) for _ in range(bars * bar_beats)]
+             for k in set(form)}
+    n_beat = int(beat * rate)
+    out = []
+    for k in form:
+        for i, semis in enumerate(notes[k]):
+            f0 = 440 * 2 ** (semis / 12)
+            fb = 110 * 2 ** ((notes[k][i - i % bar_beats] % 12) / 12)
+            for m in range(n_beat):
+                x = m / rate
+                env = math.exp(-x / 0.25)
+                v = 0.25 * env * (math.sin(2 * math.pi * f0 * x) + 0.4 * math.sin(4 * math.pi * f0 * x)
+                                  + 0.2 * math.sin(6 * math.pi * f0 * x))
+                if m < int(0.02 * rate):
+                    v += 0.3 * math.sin(2 * math.pi * 2000 * x) * math.exp(-x / 0.004)
+                if i % bar_beats == 0:
+                    v += 0.2 * math.exp(-x / 0.3) * math.sin(2 * math.pi * fb * x)
+                out.append(v)
+    return out
+
+
 def run(*args):
     p = subprocess.run([BINARY, *args], capture_output=True)
     out = None
@@ -265,6 +292,7 @@ def main():
     check(out["beats"] == [] and out["downbeatIndexes"] is None, "silence: no beats, no downbeats")
     check(out["downbeatMeter"] is None, f"silence: downbeatMeter null, no default meter (got {out['downbeatMeter']})")
     check(out["rhythm"] is None, "silence: rhythm null")
+    check(out["structure"] is None, "silence: structure null")
     check(near(out["duration"], 3, 0.001), "silence: duration 3 s")
 
     # Silence threshold: noise counts as sound by default, as silence at -50 dB.
@@ -285,6 +313,25 @@ def main():
           f"noisy: noise floor ~-53 LUFS (got {lo['noiseFloorLufs']})")
     rc, out, _, _ = run("-s", "auto", j("silence.wav"))
     check(rc == 0 and out["silence"]["thresholdDb"] == -100, "silence -s auto: falls back to -100 dB")
+
+    # Tune structure: a tune of 8 bars played AAABBB (16 s per pass).
+    write_wav(j("tune.wav"), 22050, 1, tune_form())
+    rc, out, _, _ = run(j("tune.wav"))
+    st = out.get("structure") if rc == 0 else None
+    check(st is not None and near(st["tuneSec"], 16, 0.5),
+          f"tune AAABBB: structure with a 16 s tune ({st and (st['tuneSec'], st['form'])})")
+    if st:
+        check(st["form"] in ("AAABBB", "AABBB", "AAABB"), f"tune AAABBB: form ({st['form']})")
+        check(all(min(p["start"] % 16, 16 - p["start"] % 16) < 0.3 for p in st["passes"]),
+              f"tune AAABBB: passes start on the tune ({[p['start'] for p in st['passes']]})")
+        whole = lambda d: near(d % 16, 0, 0.3) or near(d % 16, 16, 0.3)
+        check(st["jumps"] and all(j_["to"] < j_["from"] and whole(j_["from"] - j_["to"]) for j_ in st["jumps"]),
+              f"tune AAABBB: jumps go back by whole passes ({[(j_['from'], j_['to']) for j_ in st['jumps']]})")
+        label_at = {round(p["start"] / 16): p["label"] for p in st["passes"]}
+        check(all(label_at.get(round(j_["from"] / 16), "end") in ("end", label_at.get(round(j_["to"] / 16)))
+                  for j_ in st["jumps"]), "tune AAABBB: a jump lands where the same part follows")
+    rc, out, _, _ = run(j("clicks.wav"))
+    check(rc == 0 and out["structure"] is None, f"clicks: no tune, structure null ({out.get('structure') and out['structure']['form']})")
 
     # Output shape.
     rc, out, _, _ = run("--array", j("silence.wav"))
